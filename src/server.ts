@@ -10,6 +10,10 @@ import { rank, answer } from './search.ts'
 export function createDesk() {
   const assets = provider()
   const recent = new Map<string, unknown>()
+  const CACHE_LIMIT = 64
+  let cacheHits = 0
+  let cacheMisses = 0
+  let cacheEvictions = 0
   const server = createServer(async (req,res) => {
     function json(value:unknown, status=200) {
       res.writeHead(status, {'Content-Type':'application/json','Cache-Control':'no-store'})
@@ -69,15 +73,62 @@ export function createDesk() {
             return json({error:'Local answer unavailable. Check the rag profile and rag:setup.'},503)
           }
         }
+
         await wait(q.length <= 3 ? 750 : 60)
-        if (recent.has(q)) return json(recent.get(q))
-        const hits = rank(cards,q).slice(0,5)
-        const result = {hits, answer: answer(hits)}
-        recent.set(q,result)
+
+        // Normalize the query for cache lookup
+        const normalizedQuery = q.toLowerCase().replace(/\s+/g, ' ')
+
+        // Include depot in the cache key
+        const cacheKey = `${site}:${normalizedQuery}`
+
+        // Check cache
+        if (recent.has(cacheKey)) {
+          cacheHits++
+
+          const cached = recent.get(cacheKey)
+
+          // Move accessed entry to the most recently used position
+          recent.delete(cacheKey)
+          recent.set(cacheKey, cached)
+
+          return json(cached)
+        }
+
+        cacheMisses++
+
+        // Generate fresh depot-specific results
+        const hits = rank(cards, q).slice(0, 5)
+        const result = { hits, answer: answer(hits) }
+
+        // Store result
+        recent.set(cacheKey, result)
+
+        // Evict least recently used entry if capacity is exceeded
+        if (recent.size > CACHE_LIMIT) {
+
+          cacheEvictions++
+
+          const oldestKey = recent.keys().next().value
+
+          if (oldestKey !== undefined) {
+            recent.delete(oldestKey)
+          }
+        }
+
         return json(result)
       }
       json({error:'Unknown route'},404)
     } catch { json({error:'Service unavailable'},503) }
   })
-  return {server, stats: assets.stats}
+  return {
+    server,
+    stats: assets.stats,
+    cacheStats: () => ({
+      size: recent.size,
+      hits: cacheHits,
+      misses: cacheMisses,
+      evictions: cacheEvictions
+    })
+  }
 }
